@@ -351,3 +351,78 @@ def test_bucketed_mtp_check_is_scoped_to_transfer(monkeypatch, helper_available,
         worker.update_weights_from_ipc()
         expected = ["enter", "bucket", "bucket", "exit"] if helper_available else ["bucket", "bucket"]
         assert events == expected + ["postprocess"]
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_ipc_bucket_reuse_preserves_delayed_weights(monkeypatch, deferred):
+    model = torch.nn.Linear(2, 2, bias=False)
+    pending = []
+    received = []
+
+    def online_process_loader(*args):
+        pass
+
+    if deferred:
+        model.weight.weight_loader = online_process_loader
+
+    class Receiver:
+        def __init__(self, **kwargs):
+            pass
+
+        def receive_weights(self, on_bucket_received):
+            bucket = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+            for value in (0, 100):
+                bucket.copy_(torch.arange(4).reshape(2, 2) + value)
+                on_bucket_received([("weight", bucket)], value == 100)
+            bucket.fill_(-999)
+
+    def load(weights, **kwargs):
+        for _, value in weights:
+            if deferred:
+                pending.append(value)
+            else:
+                received.append(value.clone())
+
+    loader_utils = types.ModuleType("vllm.model_executor.model_loader.utils")
+    loader_utils.process_weights_after_loading = lambda *args: None
+    monkeypatch.setitem(sys.modules, loader_utils.__name__, loader_utils)
+    monkeypatch.setattr(_vllm_rollout_utils, "BucketedWeightReceiver", Receiver)
+    monkeypatch.setattr(_vllm_rollout_utils, "patch_vllm_moe_model_weight_loader", lambda model: None)
+    monkeypatch.setattr(_vllm_rollout_utils, "stage_unquantized_moe_params", lambda model: [])
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.device = torch.device("cpu")
+    worker.model_runner = _FakeModelRunner(model)
+    monkeypatch.setattr(worker, "_iter_all_models", lambda: [model])
+    monkeypatch.setattr(worker, "_iter_all_models_with_config", lambda: [(model, None)])
+    monkeypatch.setattr(worker, "_get_zmq_handle", lambda: "unused")
+    monkeypatch.setattr(worker, "_use_mtp_drafter_weight_sync", lambda: False)
+    monkeypatch.setattr(worker, "_update_weights", load)
+    worker.update_weights_from_ipc()
+    for actual, value in zip(pending if deferred else received, (0, 100), strict=True):
+        torch.testing.assert_close(actual, torch.arange(4, dtype=torch.float32).reshape(2, 2) + value)
+
+
+def test_owned_layerwise_weights_filter_only_proven_remote_experts():
+    helper = _load_weight_update_utils()
+
+    def model_with_local_expert(local_id):
+        model = torch.nn.Module()
+        model.experts = torch.nn.Module()
+        model.experts.routed_experts = torch.nn.Module()
+        model.experts.routed_experts._map_global_expert_id_to_local_expert_id = (
+            lambda expert_id: 0 if expert_id == local_id else -1
+        )
+        return model
+
+    source = torch.arange(4, dtype=torch.float32)
+    weights = [(name, source) for name in
+               ("experts.0.gate_proj.weight", "experts.1.gate_proj.weight", "shared_experts.weight")]
+    local = model_with_local_expert(0)
+    owned = helper.own_layerwise_weight_updates([local], weights)
+    assert [name for name, _ in owned] == [weights[0][0], weights[2][0]]
+    assert all(value.data_ptr() != source.data_ptr() for _, value in owned)
+    assert len(helper.own_layerwise_weight_updates([local, model_with_local_expert(1)], weights)) == 3
+    assert len(helper.own_layerwise_weight_updates([torch.nn.Module()], weights)) == 3
+    source.fill_(-1)
+    for _, value in owned:
+        torch.testing.assert_close(value, torch.arange(4, dtype=torch.float32))
